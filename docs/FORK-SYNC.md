@@ -111,13 +111,14 @@ node scripts/standalone-nav-test.mjs
 
 ### 4.1 广告残留自检（最容易漏的一步）
 
-上游的广告有**三类落点**，只 grep `client.js` 会漏掉后两类，而且这两类**都不产生合并冲突**，git 会静默并入——合并命令返回成功不代表没有广告回来：
+上游的广告有**四类落点**，只 grep `client.js` 会漏掉后三类，而且后三类**都不产生合并冲突**，git 会静默并入——合并命令返回成功不代表没有广告回来：
 
 | # | 落点                              | 典型标识                                                                                       | 只查 `client.js` |
 |---|-----------------------------------|------------------------------------------------------------------------------------------------|------------------|
 | 1 | `client.js`（插件浏览器半边）     | `SponsorBanner`、`ofm_sponsor`、`SPONSOR_CARD_URL`、`showUrgentModal`、`urgentShownIds`        | 能发现           |
 | 2 | 控制台前端与文案字典              | `frontend/i18n.mjs` 的 `nav.sponsor`、侧边栏 sponsor 菜单、`sponsor.tsx` 路由、`SponsorNotice` | **漏**           |
 | 3 | UI 测试里的「等广告弹窗再关」兜底 | `scripts/*-ui-test.mjs` 的 `.ofm-sponsor-dialog` / `.ofm-sponsor-close`                        | **漏**           |
+| 4 | 被上游整体重写的文档              | README 拆页后新出现的 `docs/features.md` 里"`urgent` 触发全屏弹窗"之类描述                     | **漏**           |
 
 全仓检查（Git Bash，**必须无输出**）：
 
@@ -160,6 +161,10 @@ Select-String -Path packages\standalone\web\app.js,packages\standalone\web\app.c
 > 3. `scripts/standalone-react-ui-test.mjs`：三行等待/关闭 `.ofm-sponsor-dialog` 的兜底逻辑。
 >
 > 清理提交：`ce78a5c`。这三处正是"自动合并不报冲突"的典型形态，所以 4.1 的检查要跑**全仓**而不是只看一个文件。
+>
+> **案例（2026-12-01，同步上游 `2a4581a` / v2.9.2）**
+>
+> `client.js` 这次是 705 行的自动合并、零冲突，广告标识一处没回（仍是 0 处）；但上游把 README 的公告正文拆进了新文件 `docs/features.md`，其中两处仍写着"`urgent` 级别触发全屏弹窗"。这就是上表第 4 类：文档被整段重写，我们的措辞随旧 README 一起被覆盖，grep 标识符查不出来。处理办法见 5.4：取上游重写版，再把措辞搬到新位置。
 
 另外 `node scripts/build-manifest.mjs --check` 会一直报 `client.js` 与清单不一致，这是**预期状态**（见第 7 节），不是合并出错。
 
@@ -213,6 +218,8 @@ git add -A
 ### 5.4 README / 文档冲突
 
 保留我们的措辞（广告与 urgent 弹窗行为已改），只吸收上游新增的章节。
+
+注意：自 v2.9.2 起上游把 README 改成"索引页"，正文拆进 `docs/features.md`、`docs/install.md`、`docs/architecture.md`、`docs/privacy-and-network.md` 等。这类整体重写的 README 直接取上游（`git checkout --theirs -- README.md README_EN.md`），再把我们的措辞改动搬到现在的新位置——公告行为的描述就在 `docs/features.md` 的「公告与升级」「接收公告」两处。`docs/verification-history*.md` 是上游历史验证记录、`docs/RELEASING.md` 是上游维护者的发布说明，保留其原措辞即可。
 
 ### 5.5 想放弃这次合并
 
@@ -295,15 +302,16 @@ git config merge.ours.driver true
 - `scripts/build-standalone-ui.mjs`、`scripts/test-all.mjs`：移除广告相关构建/套件登记
 - `scripts/*-ui-test.mjs`、`scripts/*-e2e*`：去掉"等广告弹窗再关"的兜底逻辑（已落到 `scripts/standalone-react-ui-test.mjs`）
 - `src/feed.js`：`holdSeconds` 注释更新（字段仍归一化，客户端不再弹层）
-- `README.md`、`README_EN.md`：公告行为描述改为"标红 toast、不弹窗"
+- `docs/features.md`：公告行为描述改为"标红 toast、不弹窗"（v2.9.2 起公告行为正文由 README 迁到此处；`README.md`、`README_EN.md` 已变成索引页，不再含该描述）
+- `README.md`、`README_EN.md`：整体取上游的新版索引页（我们的措辞改动随正文一起迁到 `docs/features.md`）
 
 ---
 
 ## 10. 当前状态快照
 
-- 记录时间：2026-11-28
-- 上游基线：`e72860e`（`docs: remember post-merge release signing (#958)`，v2.9.1）
-- 版本：`package.json` 为 `2.9.1`（与上游同版本，故不会触发应用内升级）
-- 控制台产物：已由合并后的源码重建（8 个本地资源），`build-standalone-ui --check` 通过
+- 记录时间：2026-12-01
+- 上游基线：`2a4581a`（`Merge pull request #1026 from look-back-lysj/codex/ofm-c08-stage-20261130`，v2.9.2）
+- 版本：`package.json` 为 `2.9.2`（与上游同版本，故不会触发应用内升级）
+- 控制台产物：已由合并后的源码重建（9 个本地资源，比 v2.9.1 多出原生账户页的分包），`build-standalone-ui --check` 通过
 - 广告自检：4.1 的全仓 grep 无输出；`client.js` 广告标识 0 处（上游同基线为 31 处）
-- 分支状态：`main`、`origin/main`、`upstream/main` 同在 `e72860e`；`no-ads` 已推送到 `origin/no-ads`，无待办
+- 分支状态：`main`、`origin/main`、`upstream/main` 同在 `2a4581a`；`no-ads` 的合并提交已推送到 `origin/no-ads`

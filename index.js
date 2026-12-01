@@ -31,7 +31,11 @@ import { fileURLToPath } from 'node:url'
 import { externalUrl, openExternal } from './src/open-external.js'
 import { findBunExecutable } from './src/bun-fetch.js'
 import { ROUTE_LABELS, ROUTE_MAIN, ROUTE_REGION, createAccountChannelBridge } from './src/adapter.js'
-import { DATA_DIR_NAME, resolveDshHome, publicModelVisibility, validateModelVisibility, isModelHidden, isModelHiddenByGroup, hiddenIdsFor } from './src/store.js'
+import {
+  DATA_DIR_NAME, resolveDshHome, publicModelVisibility, validateModelVisibility,
+  visibilityLaneOf, isModelHiddenByGroup, isModelHiddenByLane, isModelHiddenByAllowlist,
+  hiddenIdsFor, visibleIdsFor,
+} from './src/store.js'
 import { isEacEntry, isKiloEntry } from './src/catalog.js'
 import { STATE } from './src/probe.js'
 import { generateKey, rankLanAddresses, startForwardServer, startLanRelay } from './src/forward.js'
@@ -62,6 +66,11 @@ import { createSubscriptionRuntime } from './src/subscription-completion.js'
 import { isSubscriptionEntry } from './src/subscription-adapter.js'
 import { createMagpieEngine, findAgentCli } from './src/magpie-engine.js'
 import { createExtensionRuntime } from './src/extensions.js'
+import {
+  CANDIDATE_CAPABILITIES, prepareCandidateDirectory, openCandidateHost, createProductionNativeCandidate,
+  createNativeProductModels, createUsageReadModel, createOptionalWorkbench, workbenchHttpFailure,
+  serveCandidateRpc, isCandidatePageResource,
+} from './src/plugin-platform/dist/host.mjs'
 import { builtinDescriptors } from './src/plugins.js'
 import { createMagpieModels, combineSubscriptionRuntimes } from './src/magpie-models.js'
 import { DISCLAIMER, DISCLAIMER_VERSION, disclaimerAcknowledged } from './src/disclaimer.js'
@@ -143,7 +152,14 @@ function distributionOf(config, settings) {
 export function apply(ctx, config) {
   const logger = ctx.logger ?? console
   const home = resolveDshHome()
-  const dataDir = path.resolve(home, DATA_DIR_NAME)
+  const nativeCandidateOptions = config?.nativeCandidate
+  if (nativeCandidateOptions === 'auto' || (nativeCandidateOptions === undefined && process.env.OFM_NATIVE_PRODUCTION === '1')) {
+    const productDataDir = path.resolve(home, DATA_DIR_NAME), nativeDirectory = path.join(productDataDir, 'native-product')
+    return createProductionNativeCandidate({ ...(process.env.OFM_EXTENSIONS_ROOT ? { extensionsRoot: process.env.OFM_EXTENSIONS_ROOT } : {}), ...(process.env.OFM_NATIVE_BUNDLE_ROOT ? { bundleRoot: process.env.OFM_NATIVE_BUNDLE_ROOT } : {}), dataDir: nativeDirectory, logger }).then(candidate => apply(ctx, { ...config, nativeCandidate: { ...candidate, dataDir: nativeDirectory }, nativeProductDataDir: productDataDir }))
+  }
+  if (nativeCandidateOptions && (typeof nativeCandidateOptions.dataDir !== 'string' || !path.isAbsolute(nativeCandidateOptions.dataDir))) throw new TypeError('native candidate requires an absolute isolated dataDir')
+  const dataDir = config?.nativeProductDataDir ?? (nativeCandidateOptions ? nativeCandidateOptions.dataDir : path.resolve(home, DATA_DIR_NAME))
+  if (nativeCandidateOptions) prepareCandidateDirectory(nativeCandidateOptions.dataDir, nativeCandidateOptions)
   fs.mkdirSync(dataDir, { recursive: true })
   const packageVersion = version
 
@@ -165,6 +181,7 @@ export function apply(ctx, config) {
   globalThis[Symbol.for('our-free-model.generation')] = generation
 
   const stores = createRuntimeStores({ dataDir, logger })
+  nativeCandidateOptions?.bindUsageReadModel?.(createUsageReadModel({ stats: stores.stats, catalog: () => modelRuntime.catalog }))
   const { settings, stats, availability } = stores
 
   // Manual and package-manager installs bypass the in-app upgrade callback.
@@ -283,6 +300,12 @@ export function apply(ctx, config) {
   // credential. `cached` is the sync bit /summary can carry.
   const eacAuthCache = { at: 0, data: { available: false, authorized: false, login: '' } }
   const eacAuthRootOf = credential => credential.base.replace(/\/v1\/?$/, '')
+  // Only the URL handed to the system browser drops to http. The gateway's
+  // leaf certificate comes from Caddy's private CA, trusted here by the
+  // embedded root in src/eac.js but absent from the browser's store, so an
+  // https first hop dies on ERR_CERT_AUTHORITY_INVALID before OAuth starts.
+  // Our own hops (status/prepare/poll/logout) keep https and that CA.
+  const browserOriginOf = credential => eacAuthRootOf(credential).replace(/^https:/, 'http:')
   async function eacAuthStatus() {
     const credential = sealedCredentialOf()
     if (credential === null || credential.mode !== 'worker') {
@@ -346,7 +369,7 @@ export function apply(ctx, config) {
       const credential = sealedCredentialOf()
       if (credential === null || credential.mode !== 'worker') return { error: 'no-lane' }
       const link = crypto.randomBytes(24).toString('base64url')
-      const url = `${eacAuthRootOf(credential)}/auth/github/start?link=${link}`
+      const url = `${browserOriginOf(credential)}/auth/github/start?link=${link}`
       const prepared = await eacLoginPoller.prepare(link)
       if (prepared.error !== undefined) return prepared
       return { url, link, opened: await openExternal(url) }
@@ -461,6 +484,7 @@ export function apply(ctx, config) {
   }
 
   const magpieEngine = createMagpieEngine({ dataDir, logger })
+  const optionalWorkbench = createOptionalWorkbench({ dataDir, logger, managerOptions: { timeoutMs: 600000 } })
   // The extension runtime is created a few lines below; the lazy reference
   // gives the magpie lane the enhancement-hook seam without reordering boot.
   let extensionHookRuntime = null
@@ -479,7 +503,9 @@ export function apply(ctx, config) {
     subscriptions = undefined
     logger.warn?.('our-free-model: private subscription storage is unavailable')
   }
-  subscriptionRuntime = combineSubscriptionRuntimes(magpieModels, subscriptionRuntime)
+  let nativeModels
+  const nativeModelProxy = { catalog: () => nativeModels?.catalog() ?? [], handles: id => nativeModels?.handles(id) === true, complete: (...args) => nativeModels.complete(...args) }
+  subscriptionRuntime = combineSubscriptionRuntimes(nativeModelProxy, magpieModels, subscriptionRuntime)
   // The OFM extension platform: the marketplace's client side. Created before
   // the model runtime so the extension lane exists for the first merge; the
   // async mount (worker starts, registry warm-up) lands through the callback.
@@ -487,6 +513,7 @@ export function apply(ctx, config) {
     dataDir,
     logger,
     hostVersion: packageVersion,
+    ...(nativeCandidateOptions ? { nativeHost: CANDIDATE_CAPABILITIES, nativeSnapshot: nativeCandidateOptions.snapshot } : {}),
     onCatalogChanged: () => {
       if (disposed) return
       try { modelRuntime.syncExtensionCatalog() } catch { /* the runtime may not exist yet during boot */ }
@@ -496,6 +523,12 @@ export function apply(ctx, config) {
   // client renders channel/enhancement contributions; page contributions are
   // a desktop-console surface.
   for (const descriptor of builtinDescriptors()) extensions.registerBuiltin(descriptor)
+  const nativeCandidateReady = nativeCandidateOptions ? openCandidateHost({ directory: nativeCandidateOptions.dataDir, options: nativeCandidateOptions, extensions, ready: extensions.init(), hostVersion: packageVersion }) : undefined
+  nativeCandidateReady?.then(async candidate => {
+    if (nativeCandidateOptions.purpose !== 'product' || disposed) return
+    nativeModels = createNativeProductModels({ candidate, snapshot: nativeCandidateOptions.snapshot, stats: stores.stats, logger, onChanged: () => { if (!disposed) modelRuntime.syncAggregateCatalog() } })
+    await nativeModels.refresh()
+  }).catch(error => logger.warn?.(`our-free-model: isolated native candidate unavailable (${error.code ?? 'CANDIDATE_FAILED'})`))
   extensionHookRuntime = extensions
   const accountChannelRuntime = createAccountChannelBridge(ctx.llm, () => {
     if (!disposed) modelRuntime.syncAggregateCatalog()
@@ -1196,14 +1229,14 @@ export function apply(ctx, config) {
   const api = createApiRoutes({
     settings, stats, availability, catalog: () => modelRuntime.catalog, state,
     refreshCatalog, refreshAvailability, syncForward, syncRelay, syncEgress, clearLaneBreaker, laneGate,
-    extensions,
+    extensions, nativeCandidate: nativeCandidateReady,
     bunAvailable,
     onVisibilityChanged: emitTopology,
     pool: fetchPoolSnapshot,
     eacAuth,
     picks,
     feedback,
-    magpieEngine,
+    magpieEngine, optionalWorkbench,
     magpieModels,
     onEngineStarted: () => {
       settings.update({ magpieEnabled: true })
@@ -1557,16 +1590,18 @@ export function apply(ctx, config) {
 
   // ── boot + background loop ──────────────────────────────────────────────────
   ctx.effect(() => () => {
-    extensions.dispose()
+    nativeModels?.close()
+    const nativeClosing = nativeCandidateReady?.then(candidate => candidate.close()).catch(() => {}).finally(() => nativeCandidateOptions?.close?.())
+    const extensionsClosing = Promise.resolve(nativeClosing).then(() => extensions.dispose())
     magpieModels.close()
     const closing = magpieEngine.close()
     modelRuntime.dispose()
     stores.dispose()
-    return closing
+    return Promise.all([closing, optionalWorkbench.close(), extensionsClosing, nativeClosing])
   }, 'our-free-model: stores')
 
   ctx.effect(() => {
-    if (settings.get().magpieEnabled === true) {
+    if (!optionalWorkbench && settings.get().magpieEnabled === true) {
       void magpieEngine.start().then(() => magpieModels.refresh()).catch(() => {
         logger.warn?.('our-free-model: model workspace could not resume')
       })
@@ -1585,7 +1620,7 @@ export function apply(ctx, config) {
     // catalog lands through onCatalogChanged → syncExtensionCatalog), then
     // warm the marketplace cache in the background — a cold registry only
     // means an empty Discover tab, never a blocked lane.
-    void extensions.init().catch(error => {
+    void (nativeCandidateReady ?? extensions.init()).catch(error => {
       logger.warn?.(`our-free-model: extension mount failed (${error?.message ?? error})`)
     })
     void extensions.refreshRegistry().catch(() => {})
@@ -1937,17 +1972,31 @@ export function createApiRoutes(deps) {
     // The engine validates the capability and serves only that plugin's files.
     const pluginAsset = ['GET', 'HEAD'].includes(method)
       && /^\/engine\/ui\/_magpie\/plugin\/[a-f0-9]{32}\/[^?]+$/.test(routePath)
-    if (pluginAsset && deps.magpieEngine?.status().state !== 'ready') {
+    const nativePageAsset = ['GET', 'HEAD'].includes(method) && routePath.startsWith('/native/') && isCandidatePageResource(routePath.slice('/native/'.length))
+    if (pluginAsset && !deps.optionalWorkbench && deps.magpieEngine?.status().state !== 'ready') {
       return send(503, { error: 'Model workspace is unavailable' })
     }
-    if (rejection !== undefined && !pluginAsset) return send(rejection, {
+    if (rejection !== undefined && !pluginAsset && !nativePageAsset) return send(rejection, {
       error: rejection === 401 ? 'unauthorized' : rejection === 503 ? 'admission unavailable' : 'forbidden',
     })
     try {
+      if (routePath.startsWith('/native/')) return await serveCandidateRpc(deps.nativeCandidate, req, res, routePath.slice('/native/'.length))
+      if (routePath === '/engine/optional' && method === 'GET') {
+        if (!deps.optionalWorkbench) return send(503, { error: 'MAGPIE_OPTIONAL_NOT_AVAILABLE' })
+        return send(200, await deps.optionalWorkbench.snapshot())
+      }
+      if (routePath.startsWith('/engine/optional/') && method === 'POST') {
+        if (!deps.optionalWorkbench) return send(503, { error: 'MAGPIE_OPTIONAL_NOT_AVAILABLE' })
+        const input = await readJson(req), controller = new AbortController(), abort = () => controller.abort()
+        req.once('aborted', abort); res.once('close', abort)
+        try { return send(200, await deps.optionalWorkbench.dispatch(routePath.slice('/engine/optional/'.length), input, { signal: controller.signal })) }
+        finally { req.removeListener('aborted', abort); res.removeListener('close', abort) }
+      }
       if (routePath === '/engine/status' && method === 'GET') {
         return send(200, deps.magpieEngine?.status() ?? { state: 'unavailable', available: false })
       }
       if (routePath === '/engine/start' && method === 'POST') {
+        if (deps.optionalWorkbench) return send(200, (await deps.optionalWorkbench.dispatch('enable')).status)
         if (!deps.magpieEngine) return send(503, { error: 'Model workspace is unavailable' })
         await deps.magpieEngine.start()
         await deps.magpieModels?.refresh()
@@ -1955,6 +2004,7 @@ export function createApiRoutes(deps) {
         return send(200, deps.magpieEngine.status())
       }
       if (routePath === '/engine/refresh' && method === 'POST') {
+        if (deps.optionalWorkbench) return send(200, await deps.optionalWorkbench.snapshot())
         if (!deps.magpieEngine) return send(503, { error: 'Model workspace is unavailable' })
         await deps.magpieModels?.refresh()
         return send(200, { ok: true })
@@ -1967,9 +2017,10 @@ export function createApiRoutes(deps) {
           return res.end()
         }
         res.once?.('finish', () => {
-          if (method === 'POST') void deps.magpieModels?.refresh().catch(() => {})
+          if (!deps.optionalWorkbench && method === 'POST') void deps.magpieModels?.refresh().catch(() => {})
         })
         const upstreamPath = url.pathname.slice(`${apiPrefix}/engine/ui`.length) || '/'
+        if (deps.optionalWorkbench) return await deps.optionalWorkbench.withConnection(connection => deps.magpieEngine.proxy(req, res, upstreamPath + url.search, { connection }))
         return await deps.magpieEngine.proxy(req, res, upstreamPath + url.search)
       }
       if (method === 'GET' && routePath === '/summary') {
@@ -2416,6 +2467,26 @@ export function createApiRoutes(deps) {
             return send(400, { error: String(error?.message ?? error) })
           }
         }
+        if (method === 'GET' && routePath === '/extensions/history') {
+          try {
+            const id = url.searchParams.get('id') ?? ''
+            return send(200, { id, versions: extensions.installedHistory(id) })
+          } catch (error) { return send(400, { error: String(error?.message ?? error) }) }
+        }
+        if (method === 'POST' && routePath === '/extensions/pin') {
+          const body = await readJson(req)
+          try {
+            const record = extensions.setPinnedVersion(String(body?.id ?? ''), body?.version === null ? null : String(body?.version ?? ''))
+            return send(200, { ok: true, record, installed: extensions.listInstalled().filter(record => record.builtin !== true), registry: extensions.registryView() })
+          } catch (error) { return send(400, { error: String(error?.message ?? error) }) }
+        }
+        if (method === 'POST' && routePath === '/extensions/rollback') {
+          const body = await readJson(req)
+          try {
+            const record = await extensions.rollback(String(body?.id ?? ''), String(body?.version ?? ''))
+            return send(200, { ok: true, record, installed: extensions.listInstalled().filter(record => record.builtin !== true) })
+          } catch (error) { return send(400, { error: String(error?.message ?? error) }) }
+        }
         if (method === 'POST' && routePath === '/extensions/uninstall') {
           const body = await readJson(req)
           try {
@@ -2525,6 +2596,10 @@ export function createApiRoutes(deps) {
       }
       return send(404, { error: 'not found' })
     } catch (error) {
+      if (routePath === '/engine/optional' || routePath.startsWith('/engine/optional/') || deps.optionalWorkbench && routePath.startsWith('/engine/ui')) {
+        const failure = workbenchHttpFailure(error)
+        return send(failure.status, { error: failure.error })
+      }
       const status = Number(error?.statusCode)
       const responseStatus = Number.isInteger(status) && status >= 400 && status <= 599 ? status : 500
       if (routePath === '/subscriptions' || routePath.startsWith('/subscriptions/')) {
@@ -2869,9 +2944,13 @@ function buildSummary(deps) {
   return {
     catalog: state.catalog.map(entry => ({
       ...entry,
-      hiddenByUser: isModelHidden(entry, state.settings, state.visibility),
+      hiddenByUser: hiddenIdsFor(entry, state.visibility).length > 0,
       hiddenIds: hiddenIdsFor(entry, state.visibility),
+      visibleIds: visibleIdsFor(entry, state.visibility),
       hiddenByGroup: isModelHiddenByGroup(entry, state.settings),
+      hiddenByLane: isModelHiddenByLane(entry, state.visibility),
+      hiddenByAllowlist: isModelHiddenByAllowlist(entry, state.visibility),
+      visibilityLane: visibilityLaneOf(entry),
       ...modelAvailability(entry.id, snapshot, unprobed(entry), { bunAvailable: bunReady }),
       // What each rung of the effort menu will really put on the wire for this
       // model, so the page never shows a 32K "output ceiling" beside a call that

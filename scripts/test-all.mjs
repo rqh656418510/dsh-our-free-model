@@ -43,6 +43,7 @@ const suites = [
   ['legacy-upgrade', 'legacy-upgrade-test.mjs', mode === 'contributor' ? [] : ['--production']],
   ['engine-payload', 'engine-payload-test.mjs', []],
   ['release-preparation', 'release-preparation-test.mjs', []],
+  ['release-package', 'release-package-test.mjs', []],
   // The npm channel is a rename of this tree; a missed registration literal
   // ships a package whose two halves mount under different names (#725/#835).
   ['scoped-publish', 'scoped-publish-test.mjs', []],
@@ -94,6 +95,7 @@ const suites = [
   ['channel-localization', 'channel-localization-test.mjs', []],
   ['client-async-locale', 'client-async-locale-test.mjs', []],
   ['client-async-locale-ui', 'client-async-locale-ui-test.mjs', []],
+  ['plugin-nav-layout-ui', 'plugin-nav-layout-ui-test.mjs', []],
   ['gemini-manual-callback', 'gemini-manual-callback-test.mjs', []],
   ['gemini-manual-rpc', 'gemini-manual-rpc-test.mjs', []],
   ['open-external', 'open-external-test.mjs', []],
@@ -109,6 +111,7 @@ const suites = [
   ['standalone-management', 'standalone-management-test.mjs', []],
   ['standalone-lan', 'standalone-lan-test.mjs', []],
   ['standalone-frontend', 'standalone-frontend-test.mjs', []],
+  ['standalone-visibility-ui', 'standalone-visibility-ui-test.mjs', []],
   ['standalone-client-regression', 'standalone-client-regression-test.mjs', []],
   ['standalone-channels', 'standalone-channels-test.mjs', []],
   ['standalone-channel-filter', 'standalone-channel-filter-test.mjs', []],
@@ -143,6 +146,7 @@ const suites = [
   ['plugins-ui', 'plugins-ui-test.mjs', []],
   ['sniff', 'sniff-test.mjs', []],
   ['stream-failure', 'stream-failure-test.mjs', []],
+  ['stream-toolcall', 'stream-toolcall-test.mjs', []],
   ['truncation', 'truncation-test.mjs', []],
   ['recovery-estimate', 'recovery-estimate-test.mjs', []],
   ['recovery', 'recovery-test.mjs', []],

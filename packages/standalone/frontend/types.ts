@@ -1,13 +1,24 @@
 export type Page = string
+export type VisibilityLane = 'free' | 'kilo' | 'eac' | 'aggregate' | 'subscription' | 'combo' | 'account' | 'extension'
+
+export interface VisibilityPolicy {
+  mode: 'blocklist' | 'allowlist'
+  hiddenLanes: VisibilityLane[]
+  visibleIds: string[]
+}
 
 export interface Model {
   id: string
   name: string
   channel: string
   routable: boolean
+  visibilityLane?: VisibilityLane
   hiddenByUser?: boolean
   hiddenIds?: string[]
   hiddenByGroup?: boolean
+  hiddenByLane?: boolean
+  hiddenByAllowlist?: boolean
+  visibleIds?: string[]
   vision?: boolean
   reasoning?: boolean
   contextWindow?: number
@@ -26,6 +37,7 @@ export interface ServiceSettings {
   hiddenModelIds: string[]
   hideFreeModels: boolean
   hideEacModels: boolean
+  visibilityPolicy: VisibilityPolicy
   streamRecovery: boolean
   standaloneProbe: boolean
   probeIntervalMinutes: number
@@ -67,6 +79,8 @@ export interface PluginRecord {
   id: string
   name: string
   version: string
+  /** Null means explicitly unpinned; older hosts may omit the field. */
+  pinnedVersion?: string | null
   kind: string
   kinds: string[]
   type: string
@@ -104,6 +118,16 @@ export interface PluginRegistryEntry extends Omit<PluginRecord, 'enabled' | 'ins
   publishedAt?: string
   changelog?: string[]
   sourceUrl?: string
+  /** Registry provenance is optional for older indexes; the UI must show an
+   * explicit unknown state instead of implying that every row came from the
+   * signed authority. */
+  source?: string
+  verified?: boolean
+  /** Compatibility data is returned by the signed registry when available. */
+  minHost?: string
+  apiCompatible?: boolean
+  /** Optional signed history exposed by a registry that supports rollback. */
+  versions?: PluginVersion[]
   models?: { id: string; name?: string }[]
   cover?: { url: string; size: number; sha256: string; contentType?: string }
   installed: boolean
@@ -113,6 +137,43 @@ export interface PluginRegistryEntry extends Omit<PluginRecord, 'enabled' | 'ins
   installable: boolean
   state: string
   fileCount: number
+}
+export interface PluginVersion {
+  version: string
+  publishedAt?: string
+  installedAt?: string
+  sha256?: string
+  source?: string
+  current?: boolean
+  pinned?: boolean
+  installable?: boolean
+  rollbackAvailable?: boolean
+  minHost?: string
+  apiVersion?: string
+  permissions?: PluginPermissions
+  requires?: string[]
+  provides?: string[]
+}
+export interface PluginMarketStat {
+  itemId: string
+  /** A local mutation can refresh one item while its peers remain cached. */
+  freshness?: 'fresh' | 'stale' | 'unknown'
+  known: boolean
+  reason?: string
+  sampledAt?: string
+  likeCount: number | null
+  downloads: number | null
+  weekDownloads: number | null
+  weekUses: number | null
+  liked: boolean | null
+  recommendedAt: string | null
+  updatedAt: string | null
+  externalMagpieUsers: number | null
+}
+export interface PluginMarketStats {
+  items: PluginMarketStat[]
+  freshness: 'fresh' | 'stale' | 'unknown'
+  sampledAt: string | null
 }
 export interface PluginUpdate {
   id: string
