@@ -174,8 +174,6 @@ test('native account UI runs through actual standalone APIs and persists account
       const packageId = JSON.stringify(openedPagePackage)
       await route.fulfill({ contentType: 'text/html', body: `<!doctype html><label>spaceId<input name="spaceId" value="saved-value"></label><script>setTimeout(() => parent.postMessage({type:'ofm:page:ready',packageId:${packageId},pageId:'settings'},'*'),25)</script>` })
     })
-    const noSponsor = () => { if (window.top !== window) return; const day = new Date(); localStorage.setItem('ofm.sponsor.last-shown.v1', `${day.getFullYear()}-${String(day.getMonth() + 1).padStart(2, '0')}-${String(day.getDate()).padStart(2, '0')}`) }
-    await context.addInitScript(noSponsor)
     const page = await context.newPage(); page.setDefaultTimeout(10000)
     const errors = []; page.on('pageerror', error => errors.push(error.message))
     // Dismiss only the existing disclaimer; authentication is the actual bootstrap session.
@@ -429,7 +427,6 @@ test('native account UI runs through actual standalone APIs and persists account
     await context.close()
     await service.close(); service = await startStandalone(options)
     const restarted = await browser.newContext({ viewport: { width: 1280, height: 960 } }), again = await restarted.newPage()
-    await restarted.addInitScript(noSponsor)
     await again.goto(service.managementUrl)
     await again.getByRole('button', { name: '原生账户', exact: true }).click()
     await again.getByRole('button', { name: '管理账户与模型' }).click()

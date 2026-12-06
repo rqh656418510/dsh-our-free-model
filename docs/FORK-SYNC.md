@@ -117,7 +117,7 @@ node scripts/standalone-nav-test.mjs
 |---|-----------------------------------|------------------------------------------------------------------------------------------------|------------------|
 | 1 | `client.js`（插件浏览器半边）     | `SponsorBanner`、`ofm_sponsor`、`SPONSOR_CARD_URL`、`showUrgentModal`、`urgentShownIds`        | 能发现           |
 | 2 | 控制台前端与文案字典              | `frontend/i18n.mjs` 的 `nav.sponsor`、侧边栏 sponsor 菜单、`sponsor.tsx` 路由、`SponsorNotice` | **漏**           |
-| 3 | UI 测试里的「等广告弹窗再关」兜底 | `scripts/*-ui-test.mjs` 的 `.ofm-sponsor-dialog` / `.ofm-sponsor-close`                        | **漏**           |
+| 3 | UI 测试里的「等广告弹窗再关」兜底 | `scripts/*-ui-test.mjs` 的 `.ofm-sponsor-dialog` / `.ofm-sponsor-close`，以及预置 `ofm.sponsor.last-shown.v1` 跳过每日弹窗的 `noSponsor` 脚本 | **漏**           |
 | 4 | 被上游整体重写的文档              | README 拆页后新出现的 `docs/features.md` 里"`urgent` 触发全屏弹窗"之类描述                     | **漏**           |
 | 5 | 新增语言字典里为已删功能补的译文  | 俄语 `ru` 的 `sponsor.banner*`、`news.urgentTitle`/`holdHint`/`gotIt`（功能已删，上游只补了翻译） | **漏**           |
 
@@ -180,7 +180,11 @@ node scripts/client-lint.mjs                                            # 会报
 >
 > 冲突只有生成物，`client.js` 是自动合并、零冲突，但上游新增的俄语 locale 把已删功能的译文带了回来：`sponsor.bannerTag`/`bannerTitle`/`bannerDescription`/`bannerCta` 四个键，加上赞助横幅（`client.js:4890` 起）和窄窗赞助卡（`client.js:5123` 起）两段 CSS，共 17 处 `sponsor`（我们的基线 0 处，上游 57 处）。它们没有任何 JS 或标签引用，是纯死代码。另一处是 `client-lint` 报出的 `news.urgentTitle`/`news.holdHint`/`news.gotIt`——urgent 弹层我们早已删除，俄语却补了这三个键。
 >
-> 清理：删掉这三段 → `npm run build:standalone-ui` → 产物 `app.js`/`app.css` 的 `sponsor` 归零 → `client-lint` 恢复 `OK`。合并提交 `fbdd9fe`。结论：**上游每轮新增的 locale 都要单独看一眼**，翻译补全只会发生在 zh/en 之外的字典里。
+> 清理：删掉这三段 → `npm run build:standalone-ui` → 产物 `app.js`/`app.css` 的 `sponsor` 归零 → `client-lint` 恢复 `OK`。合并提交 `fbdd9fe`。
+>
+> 随后的全仓审计又翻出一处 grep 抓不到的：`scripts/native-accounts-ui-test.mjs` 用 `context.addInitScript` 预置 `localStorage['ofm.sponsor.last-shown.v1']`，专门跳过每日赞助弹窗——键名既不含 `ofm-sponsor` 也不是 `SponsorBanner`，只有 4.1 里那条大小写不敏感的 `sponsor` 兜底扫描才看得见。
+>
+> 结论：**上游每轮新增的 locale 都要单独看一眼**，翻译补全只会发生在 zh/en 之外的字典里。
 
 另外 `node scripts/build-manifest.mjs --check` 会一直报 `client.js` 与清单不一致，这是**预期状态**（见第 7 节），不是合并出错。
 
@@ -319,6 +323,7 @@ git config merge.ours.driver true
 - `packages/standalone/frontend/i18n.mjs`：删除 `nav.sponsor` 文案键（中英两套字典），`nav.groupSponsor` 改名为 `nav.groupSupport`
 - `scripts/build-standalone-ui.mjs`、`scripts/test-all.mjs`：移除广告相关构建/套件登记
 - `scripts/*-ui-test.mjs`、`scripts/*-e2e*`：去掉"等广告弹窗再关"的兜底逻辑（已落到 `scripts/standalone-react-ui-test.mjs`）
+- `scripts/native-accounts-ui-test.mjs`：删掉预置 `ofm.sponsor.last-shown.v1` 的 `noSponsor` init script（每日赞助弹窗早已移除，预置只会掩盖回归）
 - `src/feed.js`：`holdSeconds` 注释更新（字段仍归一化，客户端不再弹层）
 - `docs/features.md`：公告行为描述改为"标红 toast、不弹窗"（v2.9.2 起公告行为正文由 README 迁到此处；`README.md`、`README_EN.md` 已变成索引页，不再含该描述）
 - `README.md`、`README_EN.md`：整体取上游的新版索引页（我们的措辞改动随正文一起迁到 `docs/features.md`）
