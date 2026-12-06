@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { createEacLoginPoller } from '../src/eac-login.js'
+import { createStandaloneEac } from '../packages/standalone/eac.mjs'
 import { readEacUser, writeEacUser } from '../src/eac-user.js'
 
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'ofm-login-'))
@@ -16,6 +17,30 @@ const ok = (extra = {}) => new Response(JSON.stringify({ status: 'ok', token, lo
 const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done }); return { promise, resolve } }
 const flush = () => new Promise(resolve => setImmediate(resolve))
 try {
+  for (const mount of ['', '/eac', '/services/ofm']) {
+    const seen = []
+    const standalone = createStandaloneEac({
+      dataDir: scratch, credentialOf: () => ({ mode: 'worker', base: `https://gateway.invalid${mount}/v1/` }),
+      fetch: async (input, init) => {
+        const url = new URL(input)
+        seen.push(url.pathname)
+        if (url.pathname.endsWith('/start')) return new Response(null, { status: 302 })
+        if (url.pathname.endsWith('/poll')) return ok({ ackRequired: true })
+        return Response.json({})
+      },
+      openExternal: async () => true,
+    })
+    try {
+      const started = await standalone.start()
+      assert.equal(new URL(started.url).pathname, `${mount}/auth/github/start`)
+      await standalone.poll(started.link)
+      assert.equal((await standalone.status()).unverified, true, 'a malformed 200 is not a verified denial')
+      await standalone.logout()
+      assert.deepEqual(seen, ['github/start', 'poll', 'ack', 'status', 'logout'].map(route => `${mount}/auth/${route}`))
+    } finally { standalone.dispose() }
+  }
+  console.log('ok  Worker root, mounted and nested auth routes agree across registration, browser, poll, ACK and status')
+
   let polls = 0, acks = 0, writes = 0
   const held = deferred()
   const host = createEacLoginPoller({ credentialOf: () => credential, readUser: readEacUser,
@@ -128,7 +153,8 @@ try {
 // Small stateful React/timer stand-in: execute the real hook and effects, with
 // controllable completion of HTTP calls. No real browser or external network.
 let clock = 100_000, nextTimer = 0, bundle, active
-const timers = new Map(), storage = new Map()
+const timers = new Map(), storage = new Map(), privacyStorage = new Map()
+let privacyStorageFails = false
 const setTimer = (callback, delay) => { const id = ++nextTimer; timers.set(id, { callback, delay }); return id }
 const clearTimer = id => timers.delete(id)
 const firePoll = () => {
@@ -163,18 +189,25 @@ const t = key => messages[key] ?? key
 let pollCalls = 0, startCalls = 0, reloads = 0, cancelCalls = 0, opened = true
 let pollResult = () => new Response('{"error":"gateway-http-520"}', { status: 502 })
 let cancelResult = () => new Response('{"ok":true}')
+const confirmed = { available: true, authorized: true, required: true, login: 'octocat' }
+let statusResult = () => Response.json(confirmed)
+const intervals = new Map()
+const every = (callback, delay) => { const id = ++nextTimer; intervals.set(id, { callback, delay }); return id }
 const fetch = async url => {
   if (url.includes('/login/start')) { startCalls++; return new Response(JSON.stringify({ link, url: `https://gateway.invalid/eac/auth/github/start?link=${link}`, opened })) }
   if (url.includes('/login/cancel')) { cancelCalls++; return cancelResult() }
   if (url.includes('/login/poll')) { pollCalls++; return pollResult() }
-  return new Response('{"available":true,"authorized":true,"login":"octocat"}')
+  if (url.includes('/eac/logout')) return Response.json({ ok: true })
+  return statusResult()
 }
 class ClockDate extends Date { static now() { return clock } }
-new Function('window', 'document', 'fetch', 'sessionStorage', 'setTimeout', 'clearTimeout', 'Date', fs.readFileSync(new URL('../client.js', import.meta.url), 'utf8'))(
+new Function('window', 'document', 'fetch', 'sessionStorage', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date', 'localStorage', fs.readFileSync(new URL('../client.js', import.meta.url), 'utf8'))(
   { __ModuleLoader__: { load: record => { bundle = record } } }, { baseURI: 'http://localhost/' }, fetch,
-  { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key) }, setTimer, clearTimer, ClockDate)
+  { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key) }, setTimer, clearTimer, every, id => intervals.delete(id), ClockDate,
+  { getItem: key => privacyStorage.get(key) ?? null, setItem(key, value) { if (privacyStorageFails) throw new Error('storage unavailable'); privacyStorage.set(key, value) } })
 const { useEacLogin, EacAuth } = bundle.factory(() => react).__test
-const onAuth = () => {}
+let authState
+const onAuth = update => { authState = typeof update === 'function' ? update(authState) : update }
 const mount = () => {
   const owner = { slots: [], index: 0 }
   return {
@@ -182,6 +215,47 @@ const mount = () => {
     unmount() { owner.slots.filter(value => value?.effect).forEach(value => value.cleanup?.()) },
   }
 }
+// The same hook owns manual refresh and the one-minute settings timer.
+{
+  statusResult = () => { throw new Error('status unavailable') }
+  const panel = mount(), actions = panel.render()
+  const badges = () => JSON.stringify(EacAuth({ t, auth: authState, eacLogin: actions }))
+  await flush()
+  assert.equal(authState?.unverified, true)
+  assert.ok(badges().includes('eac.pillUnverified'))
+  assert.ok(!badges().includes('eac.pillLocked'), 'a first failed check has no verdict')
+  statusResult = () => Response.json(confirmed)
+  await actions.refresh()
+  assert.deepEqual(authState, confirmed)
+  statusResult = () => { throw new Error('local API timeout') }
+  await actions.refresh()
+  assert.deepEqual(authState, { ...confirmed, unverified: true })
+  const interval = [...intervals.values()].find(entry => entry.delay === 60_000)
+  assert.ok(interval)
+  statusResult = () => Response.json({ authorized: false, local: false, unverified: true })
+  await interval.callback()
+  assert.ok(badges().includes('eac.pillOk') && badges().includes('eac.pillUnverified'))
+  assert.equal(authState.login, 'octocat')
+  const late = deferred()
+  statusResult = () => late.promise
+  const old = actions.refresh()
+  const denied = { ...confirmed, authorized: false, reason: 'star removed' }
+  statusResult = () => Response.json(denied)
+  await interval.callback()
+  late.resolve(Response.json(confirmed)); await old
+  assert.deepEqual(authState, denied, 'a stale response cannot overwrite an explicit denial')
+  statusResult = () => { throw new Error('status unavailable') }
+  await actions.logout(); await flush()
+  assert.equal(authState.authorized, false)
+  assert.equal(authState.login, '')
+  panel.unmount()
+  assert.equal(intervals.size, 0)
+  authState = undefined
+  reloads = 0
+  statusResult = () => Response.json(confirmed)
+  console.log('ok  UI: initial, manual and periodic status failures, logout and stale responses keep the correct verdict')
+}
+
 let page = mount(), login = page.render()
 await login.login(); login = page.render()
 await login.login(); assert.equal(startCalls, 1, 'pending login cannot be replaced accidentally')
@@ -229,6 +303,34 @@ const tree = EacAuth({ t, auth: { available: true, unverified: true }, eacLogin:
 assert.ok(JSON.stringify(tree).includes('eac.pillUnknown'))
 assert.equal(JSON.stringify(tree).includes('eac.pillCompat'), false)
 console.log('ok  UI: cancel/expiry clear saved links; unknown enforcement is not labeled as compatibility')
+{
+  let owner = { slots: [], index: 0 }
+  const renderNotice = () => {
+    active = owner; owner.index = 0
+    return EacAuth({ t, auth: { available: true, authorized: false }, eacLogin: { ...login, busy: false, pending: null } })
+  }
+  const nodes = node => Array.isArray(node) ? node.flatMap(nodes)
+    : node && typeof node === 'object' ? [node, ...nodes(node.children ?? [])] : []
+  const button = (tree, text) => nodes(tree).find(node => node.children?.includes(text))
+  let noticeTree = renderNotice()
+  assert.ok(JSON.stringify(noticeTree).includes('eac.requestBodyNotice'))
+  assert.equal(button(noticeTree, 'eac.login').props.disabled, false)
+  const requestsBefore = startCalls + pollCalls + cancelCalls
+  button(noticeTree, 'eac.requestBodyAck').props.onClick()
+  noticeTree = renderNotice()
+  assert.ok(JSON.stringify(noticeTree).includes('eac.requestBodyRecorded'))
+  assert.equal(Number(privacyStorage.get('ofm.eac.body-ack:v1:/api/our-free-model')), clock)
+  assert.equal(startCalls + pollCalls + cancelCalls, requestsBefore, 'acknowledgement stays in the browser')
+  owner = { slots: [], index: 0 }
+  assert.ok(JSON.stringify(renderNotice()).includes('eac.requestBodyRecorded'), 'the record survives a remount')
+  privacyStorage.clear(); privacyStorageFails = true; owner = { slots: [], index: 0 }
+  button(renderNotice(), 'eac.requestBodyAck').props.onClick()
+  noticeTree = renderNotice()
+  assert.ok(JSON.stringify(noticeTree).includes('eac.requestBodySaveFailed'))
+  assert.equal(button(noticeTree, 'eac.login').props.disabled, false, 'storage failure must not block EAC')
+  privacyStorageFails = false
+  console.log('ok  UI: EAC body notice records explicit local acknowledgement without a request or login gate')
+}
 // The real hook calls the real Host collector while a response is deliberately
 // late. No user file or remote credential is used by this integration fixture.
 let localLogin = null, lateAcks = 0
@@ -318,6 +420,8 @@ console.log('ok  UI: lost cancellation acknowledgement converges; already commit
     apply(ctx, {})
     await until(() => routes.some(route => route.kind === 'prefix'), { what: 'EAC Host API' })
     const handler = routes.find(route => route.kind === 'prefix').handler
+    const status = await callRoute(handler, 'GET', '/api/our-free-model/eac/status')
+    assert.equal(status.json.unverified, true, 'an incomplete gateway status is not a denial')
     const started = await callRoute(handler, 'POST', '/api/our-free-model/eac/login/start')
     assert.equal(started.status, 200); assert.equal(started.json.opened, true)
     assert.deepEqual(order, ['registered', 'browser'], 'Host registers the link before launching the system browser')
@@ -326,7 +430,8 @@ console.log('ok  UI: lost cancellation acknowledgement converges; already commit
     // our own registration hop keeps https and the embedded root.
     assert.match(started.json.url, /^http:\/\//, 'the system browser gets the http first hop')
     assert.match(registrationUrls[0], /^https:\/\//, 'the Host still registers over https with the embedded CA')
-    assert.equal(new URL(started.json.url).pathname, new URL(registrationUrls[0]).pathname, 'both hops address the same gateway path')
+    assert.equal(new URL(registrationUrls[0]).pathname, '/eac/auth/github/start', 'the release gateway is mounted at /eac')
+    assert.equal(new URL(started.json.url).pathname, '/eac/auth/github/start', 'the browser uses the same official mount')
     assert.equal(new URL(started.json.url).host, new URL(registrationUrls[0]).host, 'and the same host')
     const actualLink = started.json.link
     const collecting = callRoute(handler, 'GET', `/api/our-free-model/eac/login/poll?link=${actualLink}`)
