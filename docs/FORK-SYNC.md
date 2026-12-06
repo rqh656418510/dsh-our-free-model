@@ -111,7 +111,7 @@ node scripts/standalone-nav-test.mjs
 
 ### 4.1 广告残留自检（最容易漏的一步）
 
-上游的广告有**四类落点**，只 grep `client.js` 会漏掉后三类，而且后三类**都不产生合并冲突**，git 会静默并入——合并命令返回成功不代表没有广告回来：
+上游的广告有**五类落点**，只 grep `client.js` 会漏掉后四类，而且后四类**都不产生合并冲突**，git 会静默并入——合并命令返回成功不代表没有广告回来：
 
 | # | 落点                              | 典型标识                                                                                       | 只查 `client.js` |
 |---|-----------------------------------|------------------------------------------------------------------------------------------------|------------------|
@@ -119,6 +119,7 @@ node scripts/standalone-nav-test.mjs
 | 2 | 控制台前端与文案字典              | `frontend/i18n.mjs` 的 `nav.sponsor`、侧边栏 sponsor 菜单、`sponsor.tsx` 路由、`SponsorNotice` | **漏**           |
 | 3 | UI 测试里的「等广告弹窗再关」兜底 | `scripts/*-ui-test.mjs` 的 `.ofm-sponsor-dialog` / `.ofm-sponsor-close`                        | **漏**           |
 | 4 | 被上游整体重写的文档              | README 拆页后新出现的 `docs/features.md` 里"`urgent` 触发全屏弹窗"之类描述                     | **漏**           |
+| 5 | 新增语言字典里为已删功能补的译文  | 俄语 `ru` 的 `sponsor.banner*`、`news.urgentTitle`/`holdHint`/`gotIt`（功能已删，上游只补了翻译） | **漏**           |
 
 全仓检查（Git Bash，**必须无输出**）：
 
@@ -147,6 +148,15 @@ git grep -nE '赞助' -- '*.js' '*.ts' '*.tsx' '*.mjs' '*.css' '*.json' ':!docs'
 Select-String -Path packages\standalone\web\app.js,packages\standalone\web\app.css -Pattern 'sponsor|Sponsor|赞助'
 ```
 
+> 别被 `.ofm_*` 样式误导：独立端 `packages/standalone/web/app.css` 里的 `.ofm_root` 规则不是从 `frontend/` 编译出来的，而是 `scripts/lib/standalone-shared-ui.mjs` 在构建时从 `client.js` 的 `shared.CSS` 提取后注入的。所以 `client.js` 删掉一段样式后必须 `npm run build:standalone-ui` 重建，产物才会跟着干净；反过来，产物里有 `ofm_sponsor` 而 `frontend/` 搜不到，先看这个插件，不要翻错目录。字典同理——`DICT` 也是从 `client.js` 提出来打进 `app.js` 的。
+
+再补两道兜底：
+
+```powershell
+Select-String -Path client.js -Pattern 'sponsor' -CaseSensitive:$false   # 应为 0；4.1 的 grep 区分大小写，漏得掉 'sponsor.bannerTag' 这种键
+node scripts/client-lint.mjs                                            # 会报"某键只有 ru、没有 zh""从未使用"这类残留
+```
+
 ### 4.2 有输出怎么办
 
 按第 5 节删掉对应行或文件（`client.js` 见 5.3，前端与文案见 5.2/5.4），`npm run build:standalone-ui` 重建产物，再回到 4.1 重跑一次 grep，直到为空。
@@ -165,6 +175,12 @@ Select-String -Path packages\standalone\web\app.js,packages\standalone\web\app.c
 > **案例（2026-12-01，同步上游 `2a4581a` / v2.9.2）**
 >
 > `client.js` 这次是 705 行的自动合并、零冲突，广告标识一处没回（仍是 0 处）；但上游把 README 的公告正文拆进了新文件 `docs/features.md`，其中两处仍写着"`urgent` 级别触发全屏弹窗"。这就是上表第 4 类：文档被整段重写，我们的措辞随旧 README 一起被覆盖，grep 标识符查不出来。处理办法见 5.4：取上游重写版，再把措辞搬到新位置。
+
+> **案例（2026-12-06，同步上游 `52eef7c` / v3.0.0）**
+>
+> 冲突只有生成物，`client.js` 是自动合并、零冲突，但上游新增的俄语 locale 把已删功能的译文带了回来：`sponsor.bannerTag`/`bannerTitle`/`bannerDescription`/`bannerCta` 四个键，加上赞助横幅（`client.js:4890` 起）和窄窗赞助卡（`client.js:5123` 起）两段 CSS，共 17 处 `sponsor`（我们的基线 0 处，上游 57 处）。它们没有任何 JS 或标签引用，是纯死代码。另一处是 `client-lint` 报出的 `news.urgentTitle`/`news.holdHint`/`news.gotIt`——urgent 弹层我们早已删除，俄语却补了这三个键。
+>
+> 清理：删掉这三段 → `npm run build:standalone-ui` → 产物 `app.js`/`app.css` 的 `sponsor` 归零 → `client-lint` 恢复 `OK`。合并提交 `fbdd9fe`。结论：**上游每轮新增的 locale 都要单独看一眼**，翻译补全只会发生在 zh/en 之外的字典里。
 
 另外 `node scripts/build-manifest.mjs --check` 会一直报 `client.js` 与清单不一致，这是**预期状态**（见第 7 节），不是合并出错。
 
@@ -194,6 +210,8 @@ git commit --no-edit
 ```
 
 重建会把上游对 `frontend/**` 的改动（例如 `models.tsx`）和我们对 `client.js` 的改动同时吸收，产物自然只剩一套。
+
+> **行尾陷阱**：v3.0.0 把 `scripts/plugin-nav-layout-ui-test.mjs` 和 `scripts/ui-preview.mjs` 以 CRLF 入库（`git ls-files --eol` 显示 `i/crlf`），而 `.gitattributes` 规定 `text=auto eol=lf`，于是工作区永远被判成"已修改"，`git checkout -- <文件>` 也修不好，`git checkout no-ads` 会被拦住报 "Please commit your changes or stash them"。处理：`git add --renormalize <这两个文件>` 让它们以 LF 并入合并提交；只是切分支被 dirty 挡住时用 `git checkout -f no-ads`。上游再带 CRLF 文件进库时同样处理。
 
 ### 5.2 我们删掉的文件被上游修改（modify/delete 冲突）
 
@@ -296,7 +314,7 @@ git config merge.ours.driver true
 - `docs/sponsor-advertisement.md`、`docs/images/sponsor-beichen-examples.jpg`、`docs/images/sponsor-ui-preview.jpg`
 
 **修改**
-- `client.js`：去掉「北辰 API 中转站」横幅（组件/常量/中英文案/样式）；去掉 urgent 公告的全屏弹层（`showUrgentModal`、启动补弹、到达到达弹层），urgent 改为红色 toast；连带的文案键与 `.ofm_holdhint` 样式一并删除
+- `client.js`：去掉「北辰 API 中转站」横幅（组件/常量/中英文案/样式）；去掉 urgent 公告的全屏弹层（`showUrgentModal`、启动补弹、到达到达弹层），urgent 改为红色 toast；连带的文案键与 `.ofm_holdhint` 样式一并删除。每轮同步还要复查上游新增 locale 是否又补了这些已删功能的译文（v3.0.0 的俄语 locale 就补回了 `sponsor.banner*` 与 `news.urgent*`）
 - `packages/standalone/frontend/app.tsx`、`components/shell.tsx`、`system/shell.css`：去掉侧边栏「来自赞助商的广告」菜单、`sponsor` 路由与每日弹窗挂载
 - `packages/standalone/frontend/i18n.mjs`：删除 `nav.sponsor` 文案键（中英两套字典），`nav.groupSponsor` 改名为 `nav.groupSupport`
 - `scripts/build-standalone-ui.mjs`、`scripts/test-all.mjs`：移除广告相关构建/套件登记
@@ -309,9 +327,11 @@ git config merge.ours.driver true
 
 ## 10. 当前状态快照
 
-- 记录时间：2026-12-01
-- 上游基线：`2a4581a`（`Merge pull request #1026 from look-back-lysj/codex/ofm-c08-stage-20261130`，v2.9.2）
-- 版本：`package.json` 为 `2.9.2`（与上游同版本，故不会触发应用内升级）
-- 控制台产物：已由合并后的源码重建（9 个本地资源，比 v2.9.1 多出原生账户页的分包），`build-standalone-ui --check` 通过
-- 广告自检：4.1 的全仓 grep 无输出；`client.js` 广告标识 0 处（上游同基线为 31 处）
-- 分支状态：`main`、`origin/main`、`upstream/main` 同在 `2a4581a`；`no-ads` 的合并提交已推送到 `origin/no-ads`
+- 记录时间：2026-12-06
+- 上游基线：`52eef7c`（catalog: re-sign the manifest over 21abc74，v3.0.0）
+- 版本：`package.json` 为 `3.0.0`（与上游同版本，故不会触发应用内升级）
+- 控制台产物：已由合并后的源码重建（9 个本地资源），`build-standalone-ui --check` 通过
+- 广告自检：4.1 的全仓 grep 无输出；`client.js` 广告标识 0 处（上游同基线为 57 处）；产物 `app.js`（611762 字节）/`app.css`（296361 字节）无 sponsor
+- 校验：`client-lint` OK（1103 个文案键、303 条样式规则）、`standalone-frontend-test`、`standalone-page-lifecycle-test`、`standalone-nav-test`（7/7）、`typecheck:standalone` 全部通过；冒烟启动 3.0.0，`GET /` 200、无会话访问 `/api/management/summary` 401
+- 分支状态：`main`、`origin/main`、`upstream/main` 同在 `52eef7c`；`no-ads`=`origin/no-ads`=`fbdd9fe`
+- tag：`v2.9.3`、`v3.0.0` 已 fetch 到本地，但**没有**推到 fork（避免触发 fork 的 release 工作流）
