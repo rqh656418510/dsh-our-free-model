@@ -1,5 +1,15 @@
 # OFM 项目状态记忆
 
+## 2026-12-26 no-ads 同步 v3.2.7 后控制台卡在「正在加载页面…」（已修源码，未提交）
+
+| 范围 | 结果 | 验证 |
+| --- | --- | --- |
+| `packages/standalone/agent-sessions/adapters/vscode.mjs` | Cursor/VS Code 系列的 `state.vscdb` 前缀查询由 `LIKE` 全表扫描改为 `key` 索引区间并保留 `rowid` 顺序；重复候选路径按真实文件去重 | 本机 Cursor 库 12.8 GB：修复前 Cursor 适配器 >60s 未返回，修复后整轮扫描约 0.7s（Cursor ~0.33s） |
+| `packages/standalone/agent-sessions/{worker,remote}.mjs`、`management.mjs` | 每页顶栏轮询的 `/workbench/agent-graph?summary=1` 扫描移到 Worker；HTTP 侧排队 + 15s 超时 + `dispose()` 清理，慢扫描不再冻结事件循环 | 扫描进行中请求 `/assets/app.js` 4ms 返回；浏览器登录后 `?page=agents` 直达约 0.26s，20 个真实控制台路由逐个重载均 ok（`local-models`/`multimodal-studio` 只是 Studio 子页 id，直接 `?page=` 不会进入） |
+| `scripts/agent-sessions-test.mjs`、`scripts/pack-standalone.mjs` | 新增 Cursor `cursorDiskKV` 区间边界断言与 Worker 路径测试；打包清单纳入两个新文件 | `agent-sessions-test` 16 checks 通过；`standalone-management-test` 27/27；`workbench-management-test` 11 组通过；`standalone-package-test --sources-only` 通过（484 files） |
+
+根因记录见 [docs/FORK-SYNC.md](docs/FORK-SYNC.md) 4.3。证据与复现脚本在 `.verify/loading-repro/`。`standalone-frontend-test` 因本机 `node_modules` 只带 `@esbuild/linux-x64`（Windows 需要 win32-x64）未能运行，与本次改动无关。
+
 ## 2026-12-20 工作流统一画布、实时子智能体图谱与合并 main（本地集成分支，合并进行中）
 
 当前工作树正在把本地快照 `18c26eb4` 合并到最新 `origin/main` `094f66ae`；冲突尚未全部收口，以下为本地增量源码与验证边界，不把合并前结果写成合并后的最终交付。

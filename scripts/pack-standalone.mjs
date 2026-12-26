@@ -30,7 +30,9 @@ const sourceFiles = [
   // Live subagent graph adapters imported by the standalone service.
   'packages/standalone/agent-sessions.mjs',
   'packages/standalone/agent-sessions/index.mjs',
+  'packages/standalone/agent-sessions/remote.mjs',
   'packages/standalone/agent-sessions/shared.mjs',
+  'packages/standalone/agent-sessions/worker.mjs',
   ...['claude', 'cline', 'codex', 'dsh', 'gemini', 'generic-jsonl', 'opencode', 'qoder', 'qwen', 'vscode', 'zcode', 'zed']
     .map(name => `packages/standalone/agent-sessions/adapters/${name}.mjs`),
   'packages/standalone/login-terminal.mjs',

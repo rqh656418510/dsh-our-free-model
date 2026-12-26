@@ -45,6 +45,40 @@ function stateDbCandidates(home, env, folders) {
   return [...new Set(files)]
 }
 
+const ITEM_KEY_PREFIXES = ['chat.chatMode.session.', 'icubeAiChat/', 'aicoding-chat-']
+// `state.vscdb` rows are keyed by the autoindex on `key`. A LIKE with a leading
+// wildcard (or a binary-collation LIKE) cannot use that index, so on a multi-GB
+// Cursor DB each prefix lookup became a full-table scan on the HTTP event loop.
+// Bound the same prefixes with an indexed binary range instead.
+function prefixBounds(prefix) {
+  const last = prefix.charCodeAt(prefix.length - 1)
+  return [prefix, prefix.slice(0, -1) + String.fromCharCode(last + 1)]
+}
+
+const MAX_ITEM_ROWS = 120
+const MAX_ITEM_FALLBACK_BYTES = 64 * 1024 * 1024
+
+function itemRows(db, fileSize) {
+  const rows = []
+  const keys = new Set()
+  const add = row => {
+    if (rows.length >= MAX_ITEM_ROWS || keys.has(row.key)) return
+    keys.add(row.key)
+    rows.push(row)
+  }
+  for (const prefix of ITEM_KEY_PREFIXES) {
+    const [from, to] = prefixBounds(prefix)
+    for (const row of safeAll(db, 'SELECT key, value FROM ItemTable WHERE key >= ? AND key < ? ORDER BY key LIMIT ?', from, to, MAX_ITEM_ROWS - rows.length)) add(row)
+    if (rows.length >= MAX_ITEM_ROWS) break
+  }
+  // Some VS Code forks keep chat data under arbitrary key names. Only pay for
+  // that substring scan while the database is small enough to bound the work.
+  if (rows.length < MAX_ITEM_ROWS && fileSize <= MAX_ITEM_FALLBACK_BYTES) {
+    for (const row of safeAll(db, "SELECT key, value FROM ItemTable WHERE key LIKE '%chatSession%' OR key LIKE '%composerData%' ORDER BY key LIMIT ?", MAX_ITEM_ROWS)) add(row)
+  }
+  return rows
+}
+
 function normalizeEntry(entry, index, { id, agentName, foundAt, now, projectKey }) {
   if (!isRecord(entry)) return null
   const sessionId = String(entry.sessionId ?? entry.session_id ?? entry.id ?? entry.composerId ?? entry.key ?? `${id}-${index}`)
@@ -126,7 +160,8 @@ function scanStateDb(file, config, context) {
   try {
     const tables = new Set(safeAll(db, "select name from sqlite_master where type='table'").map(row => String(row.name)))
     let mtimeMs = context.now
-    try { mtimeMs = fs.statSync(file).mtimeMs } catch { /* optional */ }
+    let fileSize = 0
+    try { const stat = fs.statSync(file); mtimeMs = stat.mtimeMs; fileSize = stat.size } catch { /* optional */ }
     const nodes = []
     let entryIndex = 0
     if (tables.has('ItemTable')) {
@@ -138,8 +173,7 @@ function scanStateDb(file, config, context) {
         const node = normalizeEntry(entry, entryIndex++, { id: config.id, agentName: config.name, foundAt: mtimeMs, now: context.now })
         if (node) nodes.push(node)
       }
-      const rows = safeAll(db, "SELECT key, value FROM ItemTable WHERE key LIKE 'chat.chatMode.session.%' OR key LIKE '%chatSession%' OR key LIKE '%composerData%' OR key LIKE 'icubeAiChat/%' OR key LIKE 'aicoding-chat-%' LIMIT 120")
-      for (const row of rows) {
+      for (const row of itemRows(db, fileSize)) {
         const value = parseValue(row.value)
         if (!value) continue
         const candidate = isRecord(value) ? { key: String(row.key), ...value } : null
@@ -148,12 +182,16 @@ function scanStateDb(file, config, context) {
       }
     }
     if (tables.has('cursorDiskKV')) {
-      const composers = safeAll(db, "SELECT key, value FROM cursorDiskKV WHERE key LIKE 'composerData:%' LIMIT 120")
+      const [composerFrom, composerTo] = prefixBounds('composerData:')
+      const composers = safeAll(db, 'SELECT key, value FROM cursorDiskKV WHERE key >= ? AND key < ? ORDER BY rowid LIMIT 120', composerFrom, composerTo)
       for (const row of composers) {
         const value = parseValue(row.value)
         if (!value) continue
         const composerId = String(value.composerId ?? String(row.key).slice('composerData:'.length))
-        const bubbles = safeAll(db, 'SELECT key, value FROM cursorDiskKV WHERE key LIKE ? LIMIT 200', `bubbleId:${composerId}:%`)
+        const [bubbleFrom, bubbleTo] = prefixBounds(`bubbleId:${composerId}:`)
+        // Bubble keys end in random UUIDs: keep insertion (rowid) order so the
+        // first/last role still reflects the real conversation order.
+        const bubbles = safeAll(db, 'SELECT key, value FROM cursorDiskKV WHERE key >= ? AND key < ? ORDER BY rowid LIMIT 200', bubbleFrom, bubbleTo)
         const messages = []
         let tokens = null
         let model = ''
@@ -202,11 +240,20 @@ function createVsCodeAdapter(config) {
     scan(context) {
       const files = stateDbCandidates(context.home, context.env, config.folders)
       const nodes = []
+      const seenFiles = new Set()
       let present = false
       for (const file of files) {
-        let exists = false
-        try { exists = fs.statSync(file).isFile() } catch { /* absent */ }
-        if (!exists) continue
+        let stat
+        try { stat = fs.statSync(file) } catch { /* absent */ }
+        if (!stat?.isFile()) continue
+        // APPDATA and home/AppData/Roaming both hit the same file on Windows, and
+        // the lowercase fallback is the same file again on case-insensitive
+        // filesystems. Scan each database once.
+        let canonical = file
+        try { canonical = fs.realpathSync.native(file) } catch { /* keep the candidate path */ }
+        if (process.platform === 'win32' || process.platform === 'darwin') canonical = canonical.toLowerCase()
+        if (seenFiles.has(canonical)) continue
+        seenFiles.add(canonical)
         present = true
         const rows = scanStateDb(file, config, context)
         if (Array.isArray(rows)) nodes.push(...rows)

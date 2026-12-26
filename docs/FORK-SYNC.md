@@ -194,6 +194,18 @@ node scripts/client-lint.mjs                                            # 会报
 
 另外 `node scripts/build-manifest.mjs --check` 会一直报 `client.js` 与清单不一致，这是**预期状态**（见第 7 节），不是合并出错。
 
+### 4.3 v3.2.7 同步后控制台卡在「正在加载页面…」
+
+上游 v3.2.7 新增的 Agent 图谱（`/api/management/workbench/agent-graph?summary=1`）会在每个控制台页面顶栏轮询，最初它在 HTTP 事件循环里同步扫描本机 Agent 会话。Cursor 适配器用的是 `key LIKE 'composerData:%'` / `LIKE 'bubbleId:<id>:%'`，在 `key` 的自动索引上无法走范围查询；当 Cursor 的 `%APPDATA%\Cursor\User\globalStorage\state.vscdb` 很大（本机 12.8 GB）时，一次请求就卡住事件循环数分钟，`/assets/*.js` 分片和 `/api/management/summary` 全部排队，于是很多页面停在加载提示。
+
+`no-ads` 上的修复（同步上游后不能直接覆盖）：
+
+- `packages/standalone/agent-sessions/adapters/vscode.mjs`：Cursor/VS Code 系列的前缀查询改为 `key >= ? AND key < ?` 的索引区间（保留 `rowid` 顺序），只在小库上保留 `%chatSession%`/`%composerData%` 子串兜底；同一 `state.vscdb` 在 Windows/大小写不敏感文件系统上去重后只扫一次。
+- `packages/standalone/agent-sessions/worker.mjs`、`remote.mjs`：Agent 图谱扫描搬进 Worker（排队、15s 超时、关闭清理），`management.mjs` 改为 `await` 并在 `dispose()` 释放；扫描再慢也只影响这条请求，不会冻结整个服务。
+- `scripts/agent-sessions-test.mjs` 增加 Cursor composer/bubble 区间边界与 Worker 测试；`scripts/pack-standalone.mjs` 把两个新文件加入打包清单。
+
+自查：`node scripts/agent-sessions-test.mjs`、`node scripts/standalone-management-test.mjs`。实测修复前 Cursor 适配器超过 60s 未返回，修复后整轮扫描约 0.7s，扫描期间请求 `app.js` 约 4ms 返回。
+
 ---
 
 ## 5. 冲突处理手册

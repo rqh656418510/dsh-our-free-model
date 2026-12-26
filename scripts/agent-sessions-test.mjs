@@ -601,6 +601,97 @@ try {
     assert.ok(result.projects.some(project => project.name === 'Unknown'))
   })
 
+  // cursorDiskKV is keyed by the autoindex on `key`. Prefix lookups via LIKE
+  // walk the whole database: on a multi-GB Cursor state DB that took minutes
+  // and blocked the standalone HTTP event loop. Keep range boundaries honest.
+  const cursorRoot = path.join(tmp, 'cursor-case')
+  const cursorAppdata = path.join(cursorRoot, 'appdata')
+  const cursorHome = path.join(cursorRoot, 'home')
+  const cursorData = path.join(cursorRoot, 'data')
+  check('cursor composer and bubble rows are read through indexed key ranges', () => {
+    const cursorDb = path.join(cursorAppdata, 'Cursor', 'User', 'globalStorage', 'state.vscdb')
+    mkdir(path.dirname(cursorDb))
+    {
+      const db = new DatabaseSync(cursorDb)
+      db.exec('CREATE TABLE ItemTable (key TEXT UNIQUE, value BLOB)')
+      db.exec('CREATE TABLE cursorDiskKV (key TEXT UNIQUE, value BLOB)')
+      db.prepare('INSERT INTO ItemTable (key, value) VALUES (?, ?)').run('chat.chatMode.session.cursorItem', JSON.stringify({
+        sessionId: 'cursorItem', title: 'Cursor item chat', cwd: repoA, lastMessageDate: now0 - 20_000,
+        messages: [{ role: 'user', text: 'Cursor item prompt' }, { role: 'assistant', text: 'Cursor item answer' }],
+      }))
+      const insertKv = db.prepare('INSERT INTO cursorDiskKV (key, value) VALUES (?, ?)')
+      insertKv.run('composerData:c1', JSON.stringify({ composerId: 'c1', name: 'Cursor composer', createdAt: now0 - 60_000, lastUpdatedAt: now0 - 10_000 }))
+      insertKv.run('bubbleId:c1:u1', JSON.stringify({ type: 1, text: 'Cursor prompt', createdAt: now0 - 59_000 }))
+      insertKv.run('bubbleId:c1:a1', JSON.stringify({
+        type: 2, text: 'Cursor answer', createdAt: now0 - 12_000, modelInfo: { modelName: 'cursor-model' }, tokenCount: 120,
+        toolFormerData: { name: 'read_file', params: { path: 'README.md' } },
+      }))
+      insertKv.run('composerDataOther:c2', JSON.stringify({ composerId: 'c2', name: 'Not a composer', createdAt: now0 - 60_000, lastUpdatedAt: now0 - 10_000 }))
+      insertKv.run('bubbleId:c2:a1', JSON.stringify({ type: 2, text: 'Other composer answer', createdAt: now0 - 12_000 }))
+      insertKv.run('composerData:c3', JSON.stringify({ composerId: 'c3', name: 'Cursor child composer', createdAt: now0 - 50_000, lastUpdatedAt: now0 - 9_000, parentComposerId: 'c1' }))
+      insertKv.run('bubbleId:c3:a1', JSON.stringify({ type: 2, text: 'Child answer', createdAt: now0 - 8_000 }))
+      db.close()
+    }
+    const graph = createAgentSessionGraph({ dataDir: cursorData, home: cursorHome, env: { APPDATA: cursorAppdata }, clock: () => now0 })
+    const first = graph.graph({ windowHours: 24 * 30, limit: 120 })
+    const allAgents = [...first.agents]
+    for (const project of first.projects) {
+      if (project.id !== first.project?.id) allAgents.push(...graph.graph({ project: project.id, windowHours: 24 * 30, limit: 120 }).agents)
+    }
+    const find = id => allAgents.find(agent => agent.id === id)
+    const composer = find('cursor:c1')
+    assert.ok(composer, 'composer session missing')
+    assert.equal(composer.name, 'Cursor composer')
+    assert.ok(composer.prompt)
+    assert.equal(composer.preview, 'Cursor answer')
+    assert.equal(composer.model, 'cursor-model')
+    assert.equal(composer.status, 'done')
+    assert.equal(composer.toolCount, 1)
+    assert.equal(composer.tools[0]?.name, 'read_file')
+    assert.equal(composer.parentId, null)
+    const child = find('cursor:c3')
+    assert.ok(child, 'second composer missing')
+    assert.equal(child.parentId, 'cursor:c1')
+    assert.ok(find('cursor:c3').preview === 'Child answer')
+    assert.ok(!find('cursor:c2'), 'range boundary leaked composerDataOther rows')
+    const item = find('cursor:cursorItem')
+    assert.ok(item, 'ItemTable chat mode row missing')
+    assert.equal(item.name, 'Cursor item chat')
+    assert.equal(item.preview, 'Cursor item answer')
+    const bySource = Object.fromEntries(first.sources.map(source => [source.id, source]))
+    assert.equal(bySource.cursor.status, 'sessions')
+  })
+
+  {
+    const { createAgentSessionGraphRemote } = await import('../packages/standalone/agent-sessions/remote.mjs')
+    const remote = createAgentSessionGraphRemote({ dataDir: cursorData, home: cursorHome, env: { APPDATA: cursorAppdata } })
+    try {
+      const [summary, graph] = await Promise.all([
+        remote.summary({ windowHours: 24 * 30, limit: 120 }),
+        remote.graph({ windowHours: 24 * 30, limit: 120 }),
+      ])
+      assert.equal(summary.counts.total, 3)
+      const remoteAgents = [...graph.agents]
+      for (const project of graph.projects) {
+        if (project.id !== graph.project?.id) remoteAgents.push(...(await remote.graph({ project: project.id, windowHours: 24 * 30, limit: 120 })).agents)
+      }
+      assert.ok(remoteAgents.some(agent => agent.id === 'cursor:c1'))
+      checks++
+      console.log('ok remote worker serves summary and graph off the main thread')
+    } finally {
+      remote.dispose()
+    }
+    await assert.rejects(remote.summary({}), error => error?.code === 'AGENT_GRAPH_CLOSED')
+    const impatient = createAgentSessionGraphRemote({ dataDir: cursorData, home: cursorHome, env: { APPDATA: cursorAppdata } }, { timeoutMs: 1 })
+    try {
+      await assert.rejects(impatient.summary({}), error => error?.code === 'AGENT_GRAPH_TIMEOUT')
+    } finally {
+      impatient.dispose()
+    }
+    checks++
+    console.log('ok remote worker rejects closed and timed-out requests')
+  }
+
   console.log(`PASS agent-sessions: ${checks} checks`)
 } finally {
   try { fs.rmSync(tmp, { recursive: true, force: true }) } catch { /* best effort */ }

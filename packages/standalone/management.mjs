@@ -21,7 +21,7 @@ import {
 } from '../../src/store.js'
 import { freeLaneExitSnapshot, clearLaneExits, laneProxyEcho, egressOutlet, outletLabel, normalizeSubscriptionInterval } from '../../src/egress.js'
 import { createWorkbench } from './workbench.mjs'
-import { createAgentSessionGraph } from './agent-sessions.mjs'
+import { createAgentSessionGraphRemote } from './agent-sessions/remote.mjs'
 import { createProviderManagement } from './providers.mjs'
 import { createWorkbenchLibrary, resolveWorkbenchDataDir } from './library.mjs'
 import { createRoutingManagement } from './routing.mjs'
@@ -496,15 +496,16 @@ export function createManagement({ stores, runtime, channels, eac, readAccess = 
     modelRows: () => visibleModelRows(runtime.publicModelRows(), readAccess(), runtime.state().catalog),
     ...workbenchOptions,
   }) : undefined
-  const agentSessions = dataDir ? createAgentSessionGraph({
+  // Session stores are scanned off the HTTP event loop: a slow adapter must
+  // never stall page chunks or the summary endpoint behind it.
+  const agentSessions = dataDir ? createAgentSessionGraphRemote({
     dataDir,
     ...(workbenchOptions?.home ? { home: workbenchOptions.home } : {}),
     ...(workbenchOptions?.env ? { env: workbenchOptions.env } : {}),
     ...(Array.isArray(workbenchOptions?.clients) ? { clients: workbenchOptions.clients } : {}),
     ...(Array.isArray(workbenchOptions?.descriptors) ? { descriptors: workbenchOptions.descriptors } : {}),
     ...(Array.isArray(workbenchOptions?.extraRoots) ? { extraRoots: workbenchOptions.extraRoots } : {}),
-    ...(workbench ? { workbench } : {}),
-  }) : undefined
+  }, { clients: () => workbench ? workbench.clients() : [] }) : undefined
   const emptyAggregate = Object.freeze({})
   const readAggregate = () => stores.settings.get().aggregate ?? emptyAggregate
   const commitAggregate = (expected, next) => {
@@ -1150,10 +1151,17 @@ export function createManagement({ stores, runtime, channels, eac, readAccess = 
         ...(Number.isFinite(windowHours) && windowHours > 0 ? { windowHours } : {}),
         ...(Number.isFinite(limit) && limit > 0 ? { limit } : {}),
       }
-      if (search.get('summary') === '1') json(res, 200, agentSessions.summary(options))
-      else {
-        const project = search.get('project')
-        json(res, 200, agentSessions.graph({ ...options, ...(project ? { project } : {}) }))
+      try {
+        if (search.get('summary') === '1') json(res, 200, await agentSessions.summary(options))
+        else {
+          const project = search.get('project')
+          json(res, 200, await agentSessions.graph({ ...options, ...(project ? { project } : {}) }))
+        }
+      } catch (error) {
+        if (typeof error?.code === 'string' && error.code.startsWith('AGENT_GRAPH_')) {
+          throw fail(503, msg(req, '智能体会话仍在后台扫描，请稍后重试', 'Agent sessions are still scanning; try again shortly'))
+        }
+        throw error
       }
     } else if (pathname.startsWith(`${PREFIX}/workbench/clients/`) && method === 'POST' && workbench) {
       const body = await readBody(req)
@@ -1449,6 +1457,6 @@ export function createManagement({ stores, runtime, channels, eac, readAccess = 
       }
       return true
     },
-    dispose() { desktopUpdate.close(); closed = true; bootstrap = null; sessions.clear(); privilegedSessions.clear(); return workbench?.dispose() },
+    dispose() { desktopUpdate.close(); agentSessions?.dispose(); closed = true; bootstrap = null; sessions.clear(); privilegedSessions.clear(); return workbench?.dispose() },
   }
 }
