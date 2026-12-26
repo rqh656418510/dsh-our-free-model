@@ -337,11 +337,12 @@ git config merge.ours.driver true
 
 ## 10. 当前状态快照
 
-- 记录时间：2026-12-06
-- 上游基线：`52eef7c`（catalog: re-sign the manifest over 21abc74，v3.0.0）
-- 版本：`package.json` 为 `3.0.0`（与上游同版本，故不会触发应用内升级）
-- 控制台产物：已由合并后的源码重建（9 个本地资源），`build-standalone-ui --check` 通过
-- 广告自检：4.1 的全仓 grep 无输出；`client.js` 广告标识 0 处（上游同基线为 57 处）；产物 `app.js`（611762 字节）/`app.css`（296361 字节）无 sponsor
-- 校验：`client-lint` OK（1103 个文案键、303 条样式规则）、`standalone-frontend-test`、`standalone-page-lifecycle-test`、`standalone-nav-test`（7/7）、`typecheck:standalone` 全部通过；冒烟启动 3.0.0，`GET /` 200、无会话访问 `/api/management/summary` 401
-- 分支状态：`main`、`origin/main`、`upstream/main` 同在 `52eef7c`；`no-ads`=`origin/no-ads`=`fbdd9fe`
-- tag：`v2.9.3`、`v3.0.0` 已 fetch 到本地，但**没有**推到 fork（避免触发 fork 的 release 工作流）
+- 记录时间：2026-12-26
+- 上游基线：`73a4f07`（Merge pull request #1461 from Ebony-Vinyl/release/sync-3.2.7，v3.2.7）
+- 版本：`package.json` 为 `3.2.7`（与上游同版本，故不会触发应用内升级）
+- 客户端源码：`client/src/**` 40 个分片生成 `client.js`（1349113 字节），`build-client --check` 通过
+- 控制台产物：已由合并后的源码重建（64 个本地资源，含 Studio 入口），`build-standalone-ui --check` 通过
+- 广告自检：4.1 的全仓 grep 无输出；`client.js` 广告标识 0 处（上游同基线为 57 处）；产物 `app.js`（90582 字节）/`app.css`（625621 字节）无 sponsor
+- 校验：`client-lint` OK（1368 个文案键、365 条样式规则、40 个分片）、`client-source`（25 项）、`standalone-frontend-test`、`standalone-nav-test`（7/7）、`typecheck:standalone` 通过；`standalone-page-lifecycle-test` 按上游说明跳过
+- 分支状态：`main`=`upstream/main`=`73a4f07`；本地 `no-ads` 同步提交 `5e05ab0c`；`origin/main`=`52eef7c`、`origin/no-ads`=`0918fca`（本环境无 SSH 凭据，未能推送）
+- tag：`v3.0.1`–`v3.2.7` 等已 fetch 到本地，但**没有**推到 fork（避免触发 fork 的 release 工作流）
