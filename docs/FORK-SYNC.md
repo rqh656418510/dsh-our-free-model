@@ -11,10 +11,11 @@
 > git fetch upstream --tags
 > git checkout main && git merge --ff-only upstream/main && git push origin main
 > git checkout no-ads && git merge main        # 有冲突 → 按第 5 节解决，别急着提交
+> npm run build:client                         # client.js 现在是 client/src/** 分片的生成物
 > npm run build:standalone-ui                  # 用合并后的源码重建控制台产物
-> git add -A -- packages/standalone/web
+> git add -A -- client.js packages/standalone/web
 > git commit -m "chore: 同步上游并重建控制台产物"
-> node scripts/build-standalone-ui.mjs --check && node scripts/client-lint.mjs
+> node scripts/build-client.mjs --check && node scripts/build-standalone-ui.mjs --check && node scripts/client-lint.mjs
 > git grep -nE 'SponsorBanner|ofm_sponsor|SPONSOR_CARD_URL|showUrgentModal|urgentShownIds|ofm-sponsor|SponsorNotice|SponsorPage' -- ':!docs'   # 必须无输出，见 4.1
 > git push origin no-ads
 > ```
@@ -102,6 +103,7 @@ git log --oneline main ^upstream/main    # 应输出空；有输出就是 main �
 ## 4. 合并后必做的校验
 
 ```bash
+node scripts/build-client.mjs --check          # client/src/** 分片与生成的 client.js 一致
 node scripts/build-standalone-ui.mjs --check   # 控制台产物与源码一致
 node scripts/client-lint.mjs                   # 文案字典、ofm_* 样式配平
 node scripts/standalone-frontend-test.mjs      # assets.json 与 web/ 目录一致
@@ -186,6 +188,10 @@ node scripts/client-lint.mjs                                            # 会报
 >
 > 结论：**上游每轮新增的 locale 都要单独看一眼**，翻译补全只会发生在 zh/en 之外的字典里。
 
+> **案例（2026-12-26，同步上游 `73a4f07` / v3.2.7）**
+>
+> 上游把 `client.js` 拆成 `client/src/**` 的 40 个分片，新增 `client/parts.json` 与 `scripts/build-client.mjs`，`client.js` 变成生成物；去广告改动必须落到分片（`00-prologue.js`、`10-copy.js`、`20-styles.js`、`45-dom.js`、`60-pages/72-free.js`、`74-eac.js`、`90-apply.js`），否则 `build-client --check` 立刻报不一致。上游还把广告入口扩到了 Studio：`frontend/runtime/pages.ts`、`studio-app.tsx`、`studio-entry.css`，加上 README 的赞助商区块与 `docs/images/rails/sponsor-sky.svg`、`docs/images/sponsor-beichen-logo.png`。脚本侧新出现的兜底（`eac-discovery-ui-test`、`multimodal-demo`、`standalone-multimodal-ui-test`、`ui-perf-audit`、`local-hub-market-ui-browser`）和 `client/source-test.mjs` 里的 build-sponsor 测试块也要一并删掉。全流程：改分片 → `npm run build:client` → `npm run build:standalone-ui` → 4.1 全仓 grep 为空。
+
 另外 `node scripts/build-manifest.mjs --check` 会一直报 `client.js` 与清单不一致，这是**预期状态**（见第 7 节），不是合并出错。
 
 ---
@@ -194,15 +200,12 @@ node scripts/client-lint.mjs                                            # 会报
 
 ### 5.1 `packages/standalone/web/*`（生成物冲突，最常见）
 
-两边的控制台产物文件名带内容哈希，只要两边都构建过，`app.js` / `app.css` / `assets.json` 必然冲突。
-**不要手工合并、不要粘压缩代码**，按下面三步走：
+两边的控制台产物文件名带内容哈希，只要两边都构建过，`packages/standalone/web/` 整个目录都会对不上。
+**不要手工合并、不要粘压缩代码**，直接取上游一侧，再用合并后的源码整体重建：
 
 ```bash
-# 1) 三个"总目录"文件先取自己这一侧，清掉冲突标记（内容马上会被重建覆盖）
-git checkout --ours -- packages/standalone/web/app.css \
-                      packages/standalone/web/app.js \
-                      packages/standalone/web/assets.json
-git add -- packages/standalone/web/app.css packages/standalone/web/app.js packages/standalone/web/assets.json
+# 1) 冲突文件先取上游一侧（内容马上会被重建覆盖）
+git checkout --theirs -- packages/standalone/web
 
 # 2) 用"合并后的源码"重新构建（会生成新的哈希文件并自动清理旧文件）
 npm run build:standalone-ui
@@ -213,7 +216,9 @@ node scripts/build-standalone-ui.mjs --check   # 确认一致
 git commit --no-edit
 ```
 
-重建会把上游对 `frontend/**` 的改动（例如 `models.tsx`）和我们对 `client.js` 的改动同时吸收，产物自然只剩一套。
+重建会把上游对 `frontend/**` 的改动和我们已经合并的去广告改动同时吸收，产物自然只剩一套。
+
+> **v3.2.7 起 `client.js` 也是生成物**：源码拆在 `client/src/**`（顺序见 `client/parts.json`），`npm run build:client` 生成 `client.js`，`node scripts/build-client.mjs --check` 验证。冲突时不要手改 `client.js`（先 `git checkout --theirs -- client.js`），把去广告改动落到对应分片再重建；`git add` 时要连 `client.js` 一起加。
 
 > **行尾陷阱**：v3.0.0 把 `scripts/plugin-nav-layout-ui-test.mjs` 和 `scripts/ui-preview.mjs` 以 CRLF 入库（`git ls-files --eol` 显示 `i/crlf`），而 `.gitattributes` 规定 `text=auto eol=lf`，于是工作区永远被判成"已修改"，`git checkout -- <文件>` 也修不好，`git checkout no-ads` 会被拦住报 "Please commit your changes or stash them"。处理：`git add --renormalize <这两个文件>` 让它们以 LF 并入合并提交；只是切分支被 dirty 挡住时用 `git checkout -f no-ads`。上游再带 CRLF 文件进库时同样处理。
 
@@ -316,17 +321,17 @@ git config merge.ours.driver true
 - `packages/standalone/frontend/sponsor.tsx`
 - `scripts/build-sponsor.mjs`、`scripts/sponsor-test.mjs`、`scripts/sponsor-ui-test.mjs`
 - `docs/sponsor-advertisement.md`、`docs/images/sponsor-beichen-examples.jpg`、`docs/images/sponsor-ui-preview.jpg`
+- `docs/images/rails/sponsor-sky.svg`、`docs/images/sponsor-beichen-logo.png`（v3.2.7 新增的赞助素材）
 
 **修改**
-- `client.js`：去掉「北辰 API 中转站」横幅（组件/常量/中英文案/样式）；去掉 urgent 公告的全屏弹层（`showUrgentModal`、启动补弹、到达到达弹层），urgent 改为红色 toast；连带的文案键与 `.ofm_holdhint` 样式一并删除。每轮同步还要复查上游新增 locale 是否又补了这些已删功能的译文（v3.0.0 的俄语 locale 就补回了 `sponsor.banner*` 与 `news.urgent*`）
-- `packages/standalone/frontend/app.tsx`、`components/shell.tsx`、`system/shell.css`：去掉侧边栏「来自赞助商的广告」菜单、`sponsor` 路由与每日弹窗挂载
+- `client/src/00-prologue.js`、`10-copy.js`、`20-styles.js`、`45-dom.js`、`60-pages/72-free.js`、`74-eac.js`、`90-apply.js`（生成 `client.js`）：去掉「北辰 API 中转站」横幅（组件/常量/中英文案/样式）；去掉 urgent 公告的全屏弹层（`showUrgentModal`、启动补弹、到到达弹层），urgent 改为红色 toast；连带的文案键与 `.ofm_holdhint` 样式一并删除。每轮同步还要复查上游新增 locale 是否又补了这些已删功能的译文（v3.0.0 的俄语 locale 就补回了 `sponsor.banner*` 与 `news.urgent*`）
+- `packages/standalone/frontend/app.tsx`、`components/shell.tsx`、`system/shell.css`、`runtime/pages.ts`、`studio-app.tsx`、`studio-entry.css`：去掉侧边栏「来自赞助商的广告」菜单、`sponsor` 路由、每日弹窗挂载与 Studio 的赞助页签
 - `packages/standalone/frontend/i18n.mjs`：删除 `nav.sponsor` 文案键（中英两套字典），`nav.groupSponsor` 改名为 `nav.groupSupport`
-- `scripts/build-standalone-ui.mjs`、`scripts/test-all.mjs`：移除广告相关构建/套件登记
-- `scripts/*-ui-test.mjs`、`scripts/*-e2e*`：去掉"等广告弹窗再关"的兜底逻辑（已落到 `scripts/standalone-react-ui-test.mjs`）
+- `scripts/build-standalone-ui.mjs`、`client/source-test.mjs`、`scripts/test-all.mjs`：移除广告相关构建/套件登记与 build-sponsor 测试块
+- `scripts/*-ui-test.mjs`、`scripts/*-e2e*`、`scripts/multimodal-demo.mjs`、`scripts/ui-perf-audit.mjs`、`packages/standalone/tests/local-hub-market-ui-browser.mjs`：去掉"等广告弹窗再关"的兜底逻辑
 - `scripts/native-accounts-ui-test.mjs`：删掉预置 `ofm.sponsor.last-shown.v1` 的 `noSponsor` init script（每日赞助弹窗早已移除，预置只会掩盖回归）
 - `src/feed.js`：`holdSeconds` 注释更新（字段仍归一化，客户端不再弹层）
-- `docs/features.md`：公告行为描述改为"标红 toast、不弹窗"（v2.9.2 起公告行为正文由 README 迁到此处；`README.md`、`README_EN.md` 已变成索引页，不再含该描述）
-- `README.md`、`README_EN.md`：整体取上游的新版索引页（我们的措辞改动随正文一起迁到 `docs/features.md`）
+- `README.md`、`README_EN.md`：删除上游新增的赞助商区块（v3.2.7 起又出现）
 
 ---
 
